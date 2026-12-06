@@ -1,16 +1,17 @@
 """
 Bot Discord Thông Báo Stock Blox Fruits Tự Động 24/7 (Miễn Phí 100%)
 ===================================================================
-Bản chuẩn trích xuất chính xác tên trái ác quỷ + giá Beli:
-- Lấy HTML đã giải nén template (`prop=text`) từ Blox Fruits Wiki cho Normal Stock
-  (tách đúng khung "Current Stock" trước "Last Stock").
-- Kết hợp quét Mirage Stock từ FruityBlox và Gamersberg (`?tab=mirage`).
-- Hỗ trợ đầy đủ các trái mới nhất (Dragon, Kitsune, Yeti, Gas, Tiger, Eagle, Blade...).
+Bản V3 — Tích hợp 3 lớp quét dữ liệu chống chặn Cloudflare & hỗ trợ web JavaScript (Next.js/React):
+1. Lớp 1: Jina Cloud Reader (`https://r.jina.ai/...`) — tự động render JavaScript và vượt Cloudflare
+   trên cả 4 trang: FruityBlox, Gamersberg, Blox Fruits Wiki, BloxValues.
+2. Lớp 2: Trình duyệt Google Chrome Headless có sẵn trên máy chủ GitHub Actions (`google-chrome --headless=new --dump-dom`).
+3. Lớp 3: Direct cURL kết hợp bộ lọc từ khóa thông minh sau tiêu đề Stock.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
@@ -20,6 +21,7 @@ FRUITS_DB = {
     "Rocket": ("⚪ Common", "5,000 Beli"),
     "Spin": ("⚪ Common", "7,500 Beli"),
     "Blade": ("⚪ Common", "30,000 Beli"),
+    "Chop": ("⚪ Common", "30,000 Beli"),
     "Spring": ("⚪ Common", "60,000 Beli"),
     "Bomb": ("⚪ Common", "80,000 Beli"),
     "Smoke": ("⚪ Common", "100,000 Beli"),
@@ -69,126 +71,207 @@ RARE_ALERT_FRUITS = {
 }
 
 
-def fetch_url_via_curl(url: str) -> str:
-    """Dùng curl với User-Agent trình duyệt thật để vượt tường lửa Cloudflare."""
+def fetch_via_curl(url: str) -> str:
+    """Tải nội dung trang qua curl với header trình duyệt."""
     cmd = [
-        "curl", "-sL", "--max-time", "20",
+        "curl", "-sL", "--max-time", "25",
         "-A", (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "-H", "Accept-Language: en-US,en;q=0.9,vi;q=0.8",
+        "-H", "Accept: text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "-H", "Accept-Language: en-US,en;q=0.9",
         url,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return result.stdout or ""
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return res.stdout or ""
 
 
-def extract_fruits_from_html(html_segment: str, exclude_always_in_stock: bool = False) -> list:
-    """Trích xuất tên trái ác quỷ từ HTML đã render hoặc wikitext."""
-    if not html_segment:
-        return []
-
-    found = []
-    # Ưu tiên tìm theo cấu trúc chuẩn: "Ice Fruit", "/wiki/Ice", alt="Ice", hoặc tên trái đi kèm giá tiền
-    fruit_names_pattern = "|".join(re.escape(k) for k in FRUITS_DB.keys())
-    strict_patterns = [
-        rf"\b({fruit_names_pattern})\s+Fruit\b",
-        rf"/wiki/({fruit_names_pattern})\b",
-        rf'title="({fruit_names_pattern})(?:\s+Fruit)?"',
-        rf'alt="({fruit_names_pattern})(?:\s+Fruit)?"',
-        rf">({fruit_names_pattern})<",
+def fetch_via_headless_chrome(url: str) -> str:
+    """Dùng Google Chrome có sẵn trên máy ảo GitHub Actions để chạy JavaScript và lấy DOM."""
+    chrome_bin = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium-browser")
+        or shutil.which("chromium")
+    )
+    if not chrome_bin:
+        return ""
+    cmd = [
+        chrome_bin,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "--virtual-time-budget=6000",
+        "--dump-dom",
+        url,
     ]
-    combined_pattern = "|".join(strict_patterns)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False)
+        return res.stdout or ""
+    except Exception:
+        return ""
 
-    for match in re.finditer(combined_pattern, html_segment, flags=re.IGNORECASE):
-        raw_name = next((g for g in match.groups() if g), "")
-        for official_name in FRUITS_DB:
-            if raw_name.lower() == official_name.lower():
-                if exclude_always_in_stock and official_name in ("Rocket", "Spin"):
+
+def clean_html_to_text(raw: str) -> str:
+    """Loại bỏ script/style/tag HTML để quét tên trái chính xác theo đúng thứ tự hiển thị."""
+    text = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+    # Giữ lại thuộc tính alt và title vì nhiều trang để tên trái trong <img alt="Buddha">
+    text = re.sub(r'\b(?:alt|title)="([^"]+)"', r" \1 ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def extract_fruits_in_order(text_segment: str, skip_common_defaults: bool = False) -> list:
+    """Trích xuất danh sách các trái ác quỷ xuất hiện trong đoạn văn bản."""
+    if not text_segment:
+        return []
+    found = []
+    pattern = r"\b(" + "|".join(re.escape(k) for k in FRUITS_DB.keys()) + r")\b"
+    for match in re.finditer(pattern, text_segment, flags=re.IGNORECASE):
+        word = match.group(1)
+        for official in FRUITS_DB:
+            if word.lower() == official.lower():
+                if skip_common_defaults and official in ("Rocket", "Spin"):
                     continue
-                if official_name not in found:
-                    found.append(official_name)
-
+                # Chuẩn hóa Chop -> Blade
+                canonical = "Blade" if official == "Chop" else official
+                if canonical not in found:
+                    found.append(canonical)
     return found
 
 
+def parse_wiki_stock_text(text: str) -> tuple:
+    """Tách Current Stock và Last Stock từ văn bản trang Blox Fruits Wiki."""
+    # Bỏ qua phần lời dẫn cảnh báo có chứa chữ "Rocket and Spin" hoặc "dough"
+    m_cur = re.search(r"Current\s+Stock", text, flags=re.IGNORECASE)
+    m_last = re.search(r"Last\s+Stock", text, flags=re.IGNORECASE)
+    m_before = re.search(r"Before\s+Last\s+Stock", text, flags=re.IGNORECASE)
+
+    if not m_cur:
+        return [], []
+
+    start_cur = m_cur.end()
+    end_cur = m_last.start() if (m_last and m_last.start() > start_cur) else start_cur + 1500
+    cur_fruits = extract_fruits_in_order(text[start_cur:end_cur], skip_common_defaults=True)
+
+    last_fruits = []
+    if m_last and m_last.start() > start_cur:
+        start_last = m_last.end()
+        end_last = m_before.start() if (m_before and m_before.start() > start_last) else start_last + 1500
+        last_fruits = extract_fruits_in_order(text[start_last:end_last], skip_common_defaults=True)
+
+    return cur_fruits[:7], last_fruits[:7]
+
+
+def parse_normal_and_mirage_text(text: str) -> tuple:
+    """Tách Normal Stock và Mirage Stock từ văn bản của FruityBlox / Gamersberg / BloxFruitsCode."""
+    # Tìm vị trí bắt đầu phần Normal Stock và Mirage Stock
+    m_norm = re.search(r"(?:Normal\s+(?:Stock|Dealer)|Current\s+Stock)", text, flags=re.IGNORECASE)
+    m_mir = re.search(r"(?:Mirage\s+(?:Stock|Island|Dealer)|Advanced\s+(?:Stock|Dealer))", text, flags=re.IGNORECASE)
+
+    normal_fruits = []
+    mirage_fruits = []
+
+    if m_norm and m_mir:
+        if m_norm.start() < m_mir.start():
+            normal_block = text[m_norm.end():m_mir.start()]
+            mirage_block = text[m_mir.end():m_mir.end() + 2000]
+        else:
+            mirage_block = text[m_mir.end():m_norm.start()]
+            normal_block = text[m_norm.end():m_norm.end() + 2000]
+        normal_fruits = extract_fruits_in_order(normal_block, skip_common_defaults=True)
+        mirage_fruits = extract_fruits_in_order(mirage_block, skip_common_defaults=True)
+    elif m_norm:
+        normal_fruits = extract_fruits_in_order(text[m_norm.end():m_norm.end() + 2000], skip_common_defaults=True)
+    elif m_mir:
+        mirage_fruits = extract_fruits_in_order(text[m_mir.end():m_mir.end() + 2000], skip_common_defaults=True)
+
+    return normal_fruits[:7], mirage_fruits[:7]
+
+
 def get_blox_fruits_stock() -> dict:
-    """Lấy dữ liệu Normal Stock và Mirage Stock từ Blox Fruits Wiki (prop=text), FruityBlox & Gamersberg."""
+    """Quét dữ liệu qua 3 lớp (Jina Reader -> Headless Chrome -> cURL) để luôn có danh sách trái."""
     normal_stock = []
     mirage_stock = []
     last_stock = []
-    sources_used = []
+    sources = []
 
-    # 1. Lấy Normal Stock & Last Stock từ Blox Fruits Wiki (dùng prop=text để giải nén toàn bộ template)
-    wiki_url = (
-        "https://blox-fruits.fandom.com/api.php"
-        "?action=parse&page=Blox_Fruits_%22Stock%22&prop=text&format=json"
-    )
-    raw_wiki = fetch_url_via_curl(wiki_url)
-    if raw_wiki:
-        try:
-            data = json.loads(raw_wiki)
-            html_text = data.get("parse", {}).get("text", {}).get("*", "")
-            if html_text:
-                # Tách phần "Current Stock" và "Last Stock" trên trang Wiki
-                idx_current = html_text.find("Current Stock")
-                idx_last = html_text.find("Last Stock")
-                idx_before_last = html_text.find("Before Last Stock")
+    # --- LỚP 1: Jina Cloud Reader (Render sẵn JS & vượt Cloudflare) ---
+    jina_targets = [
+        ("FruityBlox", "https://r.jina.ai/https://fruityblox.com/stock", "dual"),
+        ("Blox Fruits Wiki", "https://r.jina.ai/https://blox-fruits.fandom.com/wiki/Blox_Fruits_%22Stock%22", "wiki"),
+        ("Gamersberg", "https://r.jina.ai/https://www.gamersberg.com/blox-fruits/stock", "dual"),
+        ("BloxFruitsCode", "https://r.jina.ai/https://bloxfruitscode.com/blox-fruits-stock-live-right-now/", "dual"),
+        ("BloxValues", "https://r.jina.ai/https://bloxvalues.net/blox-fruit-stock", "dual"),
+    ]
 
-                if idx_current != -1 and idx_last != -1 and idx_last > idx_current:
-                    current_block = html_text[idx_current:idx_last]
-                    normal_stock = extract_fruits_from_html(current_block)
-                    if idx_before_last != -1 and idx_before_last > idx_last:
-                        last_block = html_text[idx_last:idx_before_last]
-                    else:
-                        last_block = html_text[idx_last:idx_last + 5000]
-                    last_stock = extract_fruits_from_html(last_block)
-                else:
-                    normal_stock = extract_fruits_from_html(html_text[:8000])
+    for name, url, mode in jina_targets:
+        raw = fetch_via_curl(url)
+        if not raw or "Just a moment..." in raw or len(raw) < 200:
+            continue
+        if mode == "wiki":
+            cur, lst = parse_wiki_stock_text(raw)
+            if cur and not normal_stock:
+                normal_stock = cur
+                sources.append(name)
+            if lst and not last_stock:
+                last_stock = lst
+        else:
+            norm, mir = parse_normal_and_mirage_text(raw)
+            if norm and not normal_stock:
+                normal_stock = norm
+                if name not in sources:
+                    sources.append(name)
+            if mir and not mirage_stock:
+                mirage_stock = mir
+                if name not in sources:
+                    sources.append(name)
+        if normal_stock and (mirage_stock or last_stock):
+            break
 
-                if normal_stock:
-                    sources_used.append("Blox Fruits Wiki")
-        except Exception as err:
-            print("Lỗi đọc Wiki JSON:", err)
-
-    # 2. Lấy Mirage Stock (và Normal Stock dự phòng) từ FruityBlox
-    html_fb = fetch_url_via_curl("https://fruityblox.com/stock")
-    if html_fb:
-        parts = re.split(r"Mirage\s+Stock", html_fb, flags=re.IGNORECASE)
-        if len(parts) > 1:
-            fb_normal = extract_fruits_from_html(parts[0])
-            fb_mirage = extract_fruits_from_html(parts[1][:10000])
-            if not normal_stock and fb_normal:
-                normal_stock = fb_normal[:7]
-            if fb_mirage:
-                mirage_stock = fb_mirage[:7]
-                sources_used.append("FruityBlox")
-
-    # 3. Lấy Mirage Stock (và Normal Stock dự phòng) từ Gamersberg nếu FruityBlox bị chặn JS
-    if not mirage_stock:
-        html_gb_mirage = fetch_url_via_curl("https://www.gamersberg.com/blox-fruits/stock?tab=mirage")
-        if html_gb_mirage:
-            gb_mirage = extract_fruits_from_html(html_gb_mirage, exclude_always_in_stock=True)
-            if gb_mirage:
-                mirage_stock = gb_mirage[:7]
-                sources_used.append("Gamersberg")
-
-    if not normal_stock:
-        html_gb_normal = fetch_url_via_curl("https://www.gamersberg.com/blox-fruits/stock?tab=normal")
-        if html_gb_normal:
-            gb_normal = extract_fruits_from_html(html_gb_normal, exclude_always_in_stock=True)
-            if gb_normal:
-                normal_stock = gb_normal[:7]
-                if "Gamersberg" not in sources_used:
-                    sources_used.append("Gamersberg")
+    # --- LỚP 2: Google Chrome Headless trực tiếp trên máy chủ GitHub Actions ---
+    if not normal_stock or not mirage_stock:
+        chrome_targets = [
+            ("FruityBlox", "https://fruityblox.com/stock", "dual"),
+            ("Blox Fruits Wiki", "https://blox-fruits.fandom.com/wiki/Blox_Fruits_%22Stock%22", "wiki"),
+            ("BloxFruitsCode", "https://bloxfruitscode.com/blox-fruits-stock-live-right-now/", "dual"),
+        ]
+        for name, url, mode in chrome_targets:
+            dom = fetch_via_headless_chrome(url)
+            if not dom or "Just a moment..." in dom:
+                continue
+            cleaned = clean_html_to_text(dom)
+            if mode == "wiki":
+                cur, lst = parse_wiki_stock_text(cleaned)
+                if cur and not normal_stock:
+                    normal_stock = cur
+                    if name not in sources:
+                        sources.append(name)
+                if lst and not last_stock:
+                    last_stock = lst
+            else:
+                norm, mir = parse_normal_and_mirage_text(cleaned)
+                if norm and not normal_stock:
+                    normal_stock = norm
+                    if name not in sources:
+                        sources.append(name)
+                if mir and not mirage_stock:
+                    mirage_stock = mir
+                    if name not in sources:
+                        sources.append(name)
+            if normal_stock and (mirage_stock or last_stock):
+                break
 
     return {
-        "normal": normal_stock[:8],
-        "mirage": mirage_stock[:8],
-        "last": last_stock[:8],
-        "source": " + ".join(sources_used) if sources_used else "Blox Fruits Wiki",
+        "normal": normal_stock[:7],
+        "mirage": mirage_stock[:7],
+        "last": last_stock[:7],
+        "source": " + ".join(sources) if sources else "FruityBlox / Blox Fruits Wiki",
     }
 
 
@@ -237,7 +320,8 @@ def send_discord_webhook(webhook_url: str, stock_data: dict) -> None:
             "value": format_stock_column(mirage_list, ""),
             "inline": False,
         })
-    elif last_list:
+
+    if last_list:
         fields.append({
             "name": "⏮️ Last Stock (Đợt bán ngay trước đó)",
             "value": format_stock_column(last_list, ""),
@@ -250,7 +334,7 @@ def send_discord_webhook(webhook_url: str, stock_data: dict) -> None:
         "embeds": [
             {
                 "title": "🏴‍☠️ Cập Nhật Kho Trái Ác Quỷ (Blox Fruits Stock)",
-                "url": "https://blox-fruits.fandom.com/wiki/Blox_Fruits_%22Stock%22",
+                "url": "https://fruityblox.com/stock",
                 "description": (
                     "Dữ liệu tự động cập nhật định kỳ ngay cả khi tắt máy tính.\n"
                     "• **Normal Dealer:** Reset mỗi 4 giờ (`07h, 11h, 15h, 19h, 23h, 03h` giờ VN)\n"
