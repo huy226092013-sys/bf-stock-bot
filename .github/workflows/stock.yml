@@ -1,0 +1,17 @@
+name: Blox Fruits Stock Notifier
+on:
+  schedule:
+    # Tự động chạy vào phút thứ 5 của mỗi 2 giờ (khớp lịch reset Normal & Mirage Stock)
+    - cron: '5 */2 * * *'
+  workflow_dispatch: # Cho phép bấm nút chạy thử ngay lập tức trên web GitHub
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tải mã nguồn
+        uses: actions/checkout@v4
+      - name: Chạy Bot Thông Báo Stock
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python3 blox_fruits_stock_bot.py
